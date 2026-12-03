@@ -1,10 +1,13 @@
 using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
+using System.Reflection;
 using FlexLabs.EntityFrameworkCore.Upsert.Internal;
 using FlexLabs.EntityFrameworkCore.Upsert.Internal.Expressions;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -31,6 +34,39 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
     public abstract string GenerateCommand(string tableName, ICollection<ICollection<(string ColumnName, ConstantValue Value, string? DefaultSql, bool AllowInserts)>> entities,
         ICollection<(string ColumnName, bool IsNullable)> joinColumns, ICollection<(string ColumnName, IKnownValue Value)>? updateExpressions,
         KnownExpression? updateCondition, bool returnResult = false);
+
+    /// <summary>
+    /// Generate a full command for the upsert operation that can return a projection of the deleted and inserted values.
+    /// </summary>
+    /// <remarks>
+    /// The default implementation bridges to the overload with the <c>returnResult</c> flag, so that runners that only implement that overload
+    /// keep working. Runners that support projections (SQL Server) override it.
+    /// </remarks>
+    /// <param name="tableName">The name of the database table</param>
+    /// <param name="entities">A collection of entity data (column names and values) to be upserted</param>
+    /// <param name="joinColumns">The columns used to match existing items in the database</param>
+    /// <param name="updateExpressions">The expressions that represent update commands for matched entities</param>
+    /// <param name="updateCondition">The expression that tests whether existing entities should be updated</param>
+    /// <param name="returnColumns">
+    /// Controls what the generated command returns:
+    /// <list type="bullet">
+    /// <item><description><see langword="null"/> – do not return any rows.</description></item>
+    /// <item><description>empty collection – return all columns via <c>inserted.*</c> / <c>RETURNING *</c>.</description></item>
+    /// <item><description>non-empty collection – return the specified columns from the <c>deleted</c>/<c>inserted</c> pseudo-tables. Providers that do not support this throw <see cref="NotSupportedException"/>.</description></item>
+    /// </list>
+    /// </param>
+    /// <returns>A fully formed database query</returns>
+    /// <exception cref="NotSupportedException">The runner cannot return a projection of the deleted and inserted values</exception>
+    public virtual string GenerateCommand(string tableName, ICollection<ICollection<(string ColumnName, ConstantValue Value, string? DefaultSql, bool AllowInserts)>> entities,
+        ICollection<(string ColumnName, bool IsNullable)> joinColumns, ICollection<(string ColumnName, IKnownValue Value)>? updateExpressions,
+        KnownExpression? updateCondition,
+        ICollection<(string Alias, bool IsDeletedParam, string ColumnName)>? returnColumns)
+        => returnColumns switch
+        {
+            null => GenerateCommand(tableName, entities, joinColumns, updateExpressions, updateCondition, returnResult: false),
+            { Count: 0 } => GenerateCommand(tableName, entities, joinColumns, updateExpressions, updateCondition, returnResult: true),
+            _ => throw new NotSupportedException(Resources.ReturnWithDeletedNotSupported),
+        };
     /// <summary>
     /// Escape the name of the table/column/schema in a given database language
     /// </summary>
@@ -99,8 +135,15 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
     /// </summary>
     protected virtual bool ShouldMapColumn(IProperty column) => true;
 
+    /// <summary>
+    /// Gets whether this runner supports returning custom projections with access to deleted (before-update) values.
+    /// Only SQL Server supports this via the MERGE...OUTPUT deleted.* syntax.
+    /// </summary>
+    protected virtual bool SupportsDeletedInReturn => false;
+
     private IEnumerable<(string SqlCommand, IEnumerable<ConstantValue> Arguments)> PrepareCommand<TEntity>(IEntityType entityType, ICollection<TEntity> entities,
-        UpsertCommandArgs<TEntity> commandArgs, bool returnResult = false)
+        UpsertCommandArgs<TEntity> commandArgs,
+        ICollection<(string Alias, bool IsDeletedParam, string ColumnName)>? returnColumns = null)
     {
         var table = TableCache.GetOrAdd(
             (GetType(), entityType, commandArgs.AllowIdentityMatch),
@@ -149,7 +192,7 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
             var columnUpdateExpressions = updateExpressions?.Length > 0
                 ? updateExpressions.Select(x => (x.Property.ColumnName, x.Value)).ToArray()
                 : null;
-            var sqlCommand = GenerateCommand(table.TableName, newEntities.Skip(entitiesProcessed - entitiesHere).Take(entitiesHere).ToArray(), joinColumnNames, columnUpdateExpressions, updateConditionExpression, returnResult);
+            var sqlCommand = GenerateCommand(table.TableName, newEntities.Skip(entitiesProcessed - entitiesHere).Take(entitiesHere).ToArray(), joinColumnNames, columnUpdateExpressions, updateConditionExpression, returnColumns);
             yield return (sqlCommand, arguments);
         }
     }
@@ -331,7 +374,7 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
         ArgumentNullException.ThrowIfNull(commandArgs);
 
         var relationalTypeMappingSource = dbContext.GetService<IRelationalTypeMappingSource>();
-        var commands = PrepareCommand(entityType, entities, commandArgs, true);
+        var commands = PrepareCommand(entityType, entities, commandArgs, returnColumns: []);
 
         var result = new List<TEntity>();
         foreach (var (sqlCommand, arguments) in commands)
@@ -375,7 +418,7 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
         ArgumentNullException.ThrowIfNull(commandArgs);
 
         var relationalTypeMappingSource = dbContext.GetService<IRelationalTypeMappingSource>();
-        var commands = PrepareCommand(entityType, entities, commandArgs, true);
+        var commands = PrepareCommand(entityType, entities, commandArgs, returnColumns: []);
 
         var result = new List<TEntity>();
         foreach (var (sqlCommand, arguments) in commands)
@@ -386,6 +429,95 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
             AttachOrUpdateEntities(dbContext, entityType, returnedEntities);
             result.AddRange(returnedEntities);
         }
+        return result;
+    }
+
+    /// <inheritdoc/>
+    public override ICollection<TOutput> RunAndReturn<TEntity, TOutput>(DbContext dbContext, IEntityType entityType, ICollection<TEntity> entities,
+        UpsertCommandArgs<TEntity> commandArgs, Expression<Func<TEntity?, TEntity?, TOutput>> returnExpression)
+        where TEntity : class
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentNullException.ThrowIfNull(entityType);
+        ArgumentNullException.ThrowIfNull(commandArgs);
+        ArgumentNullException.ThrowIfNull(returnExpression);
+
+        if (!SupportsDeletedInReturn)
+            throw new NotSupportedException(Resources.ReturnWithDeletedNotSupported);
+
+        var relationalTypeMappingSource = dbContext.GetService<IRelationalTypeMappingSource>();
+        var returnColumns = ParseReturnExpression(returnExpression, entityType);
+        ValidateDeletedReturnProjection(returnColumns, nameof(returnExpression));
+        var sqlReturnColumns = returnColumns.Select(c => (c.Alias, c.IsDeletedParam, c.ColumnName)).ToArray();
+        var columnProperties = returnColumns.Select(c => c.Property).ToArray();
+        var mapper = CreateReaderMapper(returnExpression, columnProperties, relationalTypeMappingSource);
+        var commands = PrepareCommand(entityType, entities, commandArgs, returnColumns: sqlReturnColumns);
+
+        var result = new List<TOutput>();
+        var rawSqlCommandBuilder = dbContext.GetService<IRawSqlCommandBuilder>();
+        var model = dbContext.GetService<IDesignTimeModel>().Model;
+        var dependencies = GetRelationalDependencies(dbContext);
+
+        foreach (var (sqlCommand, arguments) in commands)
+        {
+            // The command only creates the parameters. EF Core executes the statement, so the interceptors of the connection and of the command,
+            // the logging, the current transaction and the command timeout of the context apply.
+            using var dbCommand = dbContext.Database.GetDbConnection().CreateCommand();
+            var dbArguments = arguments.Select(a => PrepareDbCommandArgument(dbCommand, relationalTypeMappingSource, a)).ToArray();
+            var command = rawSqlCommandBuilder.Build(sqlCommand, dbArguments, model);
+            var parameterObject = new RelationalCommandParameterObject(dependencies.RelationalConnection, command.ParameterValues, null, dbContext, dependencies.CommandLogger, CommandSource.ExecuteSqlRaw);
+
+            using var reader = command.RelationalCommand.ExecuteReader(parameterObject);
+            while (reader.DbDataReader.Read())
+                result.Add(mapper(reader.DbDataReader));
+        }
+
+        return result;
+    }
+
+    /// <inheritdoc/>
+    public override async Task<ICollection<TOutput>> RunAndReturnAsync<TEntity, TOutput>(DbContext dbContext, IEntityType entityType, ICollection<TEntity> entities,
+        UpsertCommandArgs<TEntity> commandArgs, Expression<Func<TEntity?, TEntity?, TOutput>> returnExpression, CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentNullException.ThrowIfNull(entityType);
+        ArgumentNullException.ThrowIfNull(commandArgs);
+        ArgumentNullException.ThrowIfNull(returnExpression);
+
+        if (!SupportsDeletedInReturn)
+            throw new NotSupportedException(Resources.ReturnWithDeletedNotSupported);
+
+        var relationalTypeMappingSource = dbContext.GetService<IRelationalTypeMappingSource>();
+        var returnColumns = ParseReturnExpression(returnExpression, entityType);
+        ValidateDeletedReturnProjection(returnColumns, nameof(returnExpression));
+        var sqlReturnColumns = returnColumns.Select(c => (c.Alias, c.IsDeletedParam, c.ColumnName)).ToArray();
+        var columnProperties = returnColumns.Select(c => c.Property).ToArray();
+        var mapper = CreateReaderMapper(returnExpression, columnProperties, relationalTypeMappingSource);
+        var commands = PrepareCommand(entityType, entities, commandArgs, returnColumns: sqlReturnColumns);
+
+        var result = new List<TOutput>();
+        var rawSqlCommandBuilder = dbContext.GetService<IRawSqlCommandBuilder>();
+        var model = dbContext.GetService<IDesignTimeModel>().Model;
+        var dependencies = GetRelationalDependencies(dbContext);
+
+        foreach (var (sqlCommand, arguments) in commands)
+        {
+            // The command only creates the parameters. EF Core executes the statement, so the interceptors of the connection and of the command,
+            // the logging, the current transaction and the command timeout of the context apply.
+            using var dbCommand = dbContext.Database.GetDbConnection().CreateCommand();
+            var dbArguments = arguments.Select(a => PrepareDbCommandArgument(dbCommand, relationalTypeMappingSource, a)).ToArray();
+            var command = rawSqlCommandBuilder.Build(sqlCommand, dbArguments, model);
+            var parameterObject = new RelationalCommandParameterObject(dependencies.RelationalConnection, command.ParameterValues, null, dbContext, dependencies.CommandLogger, CommandSource.ExecuteSqlRaw);
+
+            var reader = await command.RelationalCommand.ExecuteReaderAsync(parameterObject, cancellationToken).ConfigureAwait(false);
+            await using (reader.ConfigureAwait(false))
+            {
+                while (await reader.DbDataReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    result.Add(mapper(reader.DbDataReader));
+            }
+        }
+
         return result;
     }
 
@@ -525,5 +657,302 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
             }
             return new CompositeKey(values);
         }
+    }
+
+    /// <summary>
+    /// Parses a return expression to produce the list of OUTPUT columns.
+    /// Supports <see cref="MemberInitExpression"/> (named class initialisers),
+    /// <see cref="NewExpression"/> with <see cref="NewExpression.Members"/> (anonymous types / records),
+    /// and <see cref="NewExpression"/> without Members (plain classes with parameterised constructors,
+    /// where the constructor parameter name is used as the output alias).
+    /// </summary>
+    internal static ICollection<(string Alias, bool IsDeletedParam, string ColumnName, IProperty Property, Type ResultType)> ParseReturnExpression<TEntity, TOutput>(
+        Expression<Func<TEntity, TEntity, TOutput>> expression,
+        IEntityType entityType)
+    {
+        ArgumentNullException.ThrowIfNull(expression);
+        var deletedParam = expression.Parameters[0];
+        var insertedParam = expression.Parameters[1];
+
+        return expression.Body switch
+        {
+            MemberInitExpression memberInit =>
+                ParseMemberInitColumns(memberInit, deletedParam, insertedParam, entityType),
+            NewExpression { Members: not null } newExpr =>
+                newExpr.Members.Select((m, i) =>
+                        ParseReturnColumn(m.Name, GetMemberType(m), newExpr.Arguments[i], deletedParam, insertedParam, entityType))
+                    .ToArray(),
+            NewExpression { Constructor: not null } newExpr =>
+                newExpr.Constructor.GetParameters()
+                    .Select((p, i) =>
+                        ParseReturnColumn(p.Name!, p.ParameterType, newExpr.Arguments[i], deletedParam, insertedParam, entityType))
+                    .ToArray(),
+            // Scalar projection: (d, i) => i.Name  or  (d, i) => (int?)d.Visits
+            _ => [ParseReturnColumn(typeof(TOutput).Name, typeof(TOutput), expression.Body, deletedParam, insertedParam, entityType)]
+        };
+    }
+
+    /// <summary>
+    /// Parses a <see cref="MemberInitExpression"/> that may have both constructor arguments
+    /// and property bindings: <c>new MyDto(deleted.Id) { Name = inserted.Name }</c>.
+    /// Constructor arguments are emitted first, followed by property bindings.
+    /// </summary>
+    private static (string Alias, bool IsDeletedParam, string ColumnName, IProperty Property, Type ResultType)[] ParseMemberInitColumns(
+        MemberInitExpression memberInit,
+        ParameterExpression deletedParam,
+        ParameterExpression insertedParam,
+        IEntityType entityType)
+    {
+        var ctorArgs = memberInit.NewExpression.Constructor?.GetParameters() ?? [];
+        var ctorColumns = ctorArgs
+            .Select((p, i) =>
+                ParseReturnColumn(p.Name!, p.ParameterType, memberInit.NewExpression.Arguments[i], deletedParam, insertedParam, entityType));
+
+        var bindingColumns = memberInit.Bindings.Cast<MemberAssignment>()
+            .Select(b => ParseReturnColumn(b.Member.Name, GetMemberType(b.Member), b.Expression, deletedParam, insertedParam, entityType));
+
+        return ctorColumns.Concat(bindingColumns).ToArray();
+    }
+
+    private static (string Alias, bool IsDeletedParam, string ColumnName, IProperty Property, Type ResultType) ParseReturnColumn(
+        string alias,
+        Type resultType,
+        Expression valueExpr,
+        ParameterExpression deletedParam,
+        ParameterExpression insertedParam,
+        IEntityType entityType)
+    {
+        // Strip type-conversion wrappers
+        while (valueExpr is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked } u)
+            valueExpr = u.Operand;
+
+        if (valueExpr is MemberExpression { Member: PropertyInfo propInfo, Expression: ParameterExpression paramExpr })
+        {
+            if (!ReferenceEquals(paramExpr, deletedParam) && !ReferenceEquals(paramExpr, insertedParam))
+                throw new ArgumentException(
+                    Resources.FormatReturnExpressionBindingMustAccessDeletedOrInserted(alias));
+
+            var isDeleted = ReferenceEquals(paramExpr, deletedParam);
+            var property = entityType.FindProperty(propInfo.Name)
+                ?? throw new ArgumentException(Resources.FormatUnknownProperty(propInfo.Name));
+
+            return (alias, isDeleted, property.GetColumnName(), property, resultType);
+        }
+
+        throw new ArgumentException(
+            Resources.FormatReturnExpressionBindingMustAccessDeletedOrInserted(alias));
+    }
+
+    private static Type GetMemberType(MemberInfo member)
+        => member switch
+        {
+            PropertyInfo property => property.PropertyType,
+            FieldInfo field => field.FieldType,
+            _ => throw new ArgumentException($"Unsupported return expression member: {member.Name}", nameof(member)),
+        };
+
+    internal static void ValidateDeletedReturnProjection(
+        IEnumerable<(string Alias, bool IsDeletedParam, string ColumnName, IProperty Property, Type ResultType)> returnColumns,
+        string parameterName)
+    {
+        if (returnColumns.Any(c => c.IsDeletedParam && c.ResultType.IsValueType && Nullable.GetUnderlyingType(c.ResultType) == null))
+            throw new ArgumentException(Resources.DeletedProjectionMustBeNullable, parameterName);
+    }
+
+    /// <summary>
+    /// Creates a <see cref="DbDataReader"/>-to-<typeparamref name="TOutput"/> mapper from the return expression.
+    /// Columns are read by ordinal position matching the order produced by
+    /// <see cref="ParseReturnExpression{TEntity,TOutput}"/>.
+    /// <para>
+    /// When <paramref name="columnProperties"/> and <paramref name="typeMappingSource"/> are provided,
+    /// each column is read through EF Core's <see cref="RelationalTypeMapping"/> obtained from the
+    /// corresponding <see cref="IProperty"/>. This ensures that value converters, custom store type
+    /// mappings, and provider-specific type handling are applied correctly — the same pipeline EF Core
+    /// uses when materialising entities from <c>FromSqlRaw</c> / <c>Join</c> result selectors.
+    /// The value is read as the model type of the property, and the conversions of the return expression
+    /// (<c>(long)inserted.Total</c>, <c>checked((byte)inserted.Total)</c>, <c>(int?)deleted.Visits</c>) are applied to it as written.
+    /// </para>
+    /// </summary>
+    protected static Func<DbDataReader, TOutput> CreateReaderMapper<TEntity, TOutput>(
+        Expression<Func<TEntity?, TEntity?, TOutput>> expression,
+        IProperty[]? columnProperties = null,
+        IRelationalTypeMappingSource? typeMappingSource = null)
+    {
+        ArgumentNullException.ThrowIfNull(expression);
+
+        // Build per-column readers: when EF Core type mappings are available, use them;
+        // otherwise fall back to the generic ReadValue helper.
+        RelationalTypeMapping?[]? typeMappings = null;
+        if (columnProperties != null && typeMappingSource != null)
+        {
+            typeMappings = columnProperties
+                .Select(p => typeMappingSource.FindMapping(p))
+                .ToArray();
+        }
+
+        // The single parameter our compiled lambda will receive
+        var readerParam = Expression.Parameter(typeof(DbDataReader), "reader");
+        var readValueMethod = typeof(RelationalUpsertCommandRunner)
+            .GetMethod(nameof(ReadValue), BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        // Reads column i through the EF Core type mapping as the model type of the property,
+        // then applies the conversions of the original column expression.
+        Expression BuildMappedColumn(int i, Expression columnExpression, RelationalTypeMapping mapping)
+        {
+            var (conversions, _) = SplitConversions(columnExpression);
+            var converter = mapping.Converter;
+            var modelType = columnProperties![i].ClrType;
+            var modelUnderlyingType = Nullable.GetUnderlyingType(modelType) ?? modelType;
+
+            // The reader method that EF Core uses for the mapping (e.g. GetFloat for a double property of a real column),
+            // which can be declared on the reader of the provider, and the customization of the mapping.
+            var readMethod = mapping.GetDataReaderMethod();
+            Expression readerInstance = readMethod.DeclaringType!.IsAssignableFrom(typeof(DbDataReader))
+                                            ? readerParam
+                                            : Expression.Convert(readerParam, readMethod.DeclaringType);
+            var readExpr = mapping.CustomizeDataReaderExpression(Expression.Call(readerInstance, readMethod, Expression.Constant(i)));
+
+            if (converter != null)
+            {
+                // The converter returns the boxed model type, which is unboxed as is. A conversion of the
+                // return expression (e.g. int to long) is applied afterwards, because unboxing int as long fails.
+                // The type of the property is used, not its underlying type, because the converter can return null for a value type that is nullable.
+                readExpr = Expression.Convert(
+                    Expression.Invoke(Expression.Constant(converter.ConvertFromProvider), Expression.Convert(readExpr, typeof(object))),
+                    modelType);
+            }
+            else if (readExpr.Type != modelUnderlyingType)
+            {
+                readExpr = Expression.Convert(readExpr, modelUnderlyingType);
+            }
+
+            // With conversions the column must be able to be NULL, e.g. the deleted values of an inserted row.
+            // The conversions of the expression decide what happens with NULL, as they do in C#.
+            var columnType = conversions.Count > 0 && modelUnderlyingType.IsValueType
+                                 ? typeof(Nullable<>).MakeGenericType(modelUnderlyingType)
+                                 : modelType;
+
+            if (!columnType.IsValueType || Nullable.GetUnderlyingType(columnType) != null)
+            {
+                // reader.IsDBNull(ordinal) ? default : (columnType)value
+                var isDbNullCall = Expression.Call(readerParam,
+                    typeof(DbDataReader).GetMethod(nameof(DbDataReader.IsDBNull))!,
+                    Expression.Constant(i));
+
+                readExpr = Expression.Condition(isDbNullCall, Expression.Default(columnType), Expression.Convert(readExpr, columnType));
+            }
+            else if (readExpr.Type != columnType)
+            {
+                readExpr = Expression.Convert(readExpr, columnType);
+            }
+
+            // Apply the conversions from the inside out: (long)(int?)x, checked((byte)(int)x), ...
+            for (var c = conversions.Count - 1; c >= 0; c--)
+                readExpr = Expression.MakeUnary(conversions[c].NodeType, readExpr, conversions[c].Type, conversions[c].Method);
+
+            return readExpr;
+        }
+
+        // Fallback: use the generic ReadValue helper
+        Expression BuildReadColumn(int i, Type targetType)
+        {
+            var readCall = Expression.Call(readValueMethod, readerParam,
+                Expression.Constant(i), Expression.Constant(targetType));
+            return Expression.Convert(readCall, targetType);
+        }
+
+        Expression BuildColumn(int i, Expression columnExpression, Type targetType)
+            => typeMappings?[i] is { } mapping
+                ? BuildMappedColumn(i, columnExpression, mapping)
+                : BuildReadColumn(i, targetType);
+
+        switch (expression.Body)
+        {
+            case MemberInitExpression memberInit:
+            {
+                // Constructor arguments come first in the ordinal sequence,
+                // followed by property bindings — matching ParseMemberInitColumns order.
+                var ctorParams = memberInit.NewExpression.Constructor?.GetParameters() ?? [];
+                var ordinal = 0;
+
+                var ctorArgs = ctorParams
+                    .Select((p, i) => BuildColumn(ordinal++, memberInit.NewExpression.Arguments[i], p.ParameterType))
+                    .ToArray();
+
+                var bindings = memberInit.Bindings.Cast<MemberAssignment>()
+                    .Select(b => Expression.Bind(b.Member, BuildColumn(ordinal++, b.Expression, GetMemberType(b.Member))))
+                    .ToArray();
+
+                // The constructed type is the one of the expression, which can differ from TOutput (e.g. TOutput is object).
+                var newExprNode = ctorArgs.Length > 0
+                    ? Expression.New(memberInit.NewExpression.Constructor!, ctorArgs)
+                    : memberInit.NewExpression;
+
+                var body = bindings.Length > 0
+                    ? (Expression)Expression.MemberInit(newExprNode, bindings)
+                    : newExprNode;
+
+                if (body.Type != typeof(TOutput))
+                    body = Expression.Convert(body, typeof(TOutput));
+
+                return Expression.Lambda<Func<DbDataReader, TOutput>>(body, readerParam).Compile();
+            }
+
+            case NewExpression { Constructor: not null } newExpr:
+            {
+                // Build: new TOutput(ReadColumn(0, T0), ReadColumn(1, T1), ...)
+                var args = newExpr.Constructor.GetParameters()
+                    .Select((p, i) => BuildColumn(i, newExpr.Arguments[i], p.ParameterType))
+                    .ToArray();
+
+                Expression body = Expression.New(newExpr.Constructor, args);
+
+                if (body.Type != typeof(TOutput))
+                    body = Expression.Convert(body, typeof(TOutput));
+
+                return Expression.Lambda<Func<DbDataReader, TOutput>>(body, readerParam).Compile();
+            }
+
+            default:
+            {
+                // Scalar projection: single column at ordinal 0, cast to TOutput
+                var scalarBody = BuildColumn(0, expression.Body, typeof(TOutput));
+                return Expression.Lambda<Func<DbDataReader, TOutput>>(scalarBody, readerParam).Compile();
+            }
+        }
+    }
+
+    [SuppressMessage("Usage", "EF1001", Justification = "The command executes through the relational services of the context, like ExecuteSqlRaw does.")]
+    private static IRelationalDatabaseFacadeDependencies GetRelationalDependencies(DbContext dbContext)
+        => (IRelationalDatabaseFacadeDependencies)((IDatabaseFacadeDependenciesAccessor)dbContext.Database).Dependencies;
+
+    // The conversions around a column expression, from the outermost to the innermost, and the expression below them.
+    private static (List<UnaryExpression> Conversions, Expression Inner) SplitConversions(Expression expression)
+    {
+        var conversions = new List<UnaryExpression>();
+
+        while (expression is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked } conversion)
+        {
+            conversions.Add(conversion);
+            expression = conversion.Operand;
+        }
+
+        return (conversions, expression);
+    }
+    private static object? ReadValue(DbDataReader reader, int ordinal, Type targetType)
+    {
+        if (reader.IsDBNull(ordinal))
+            return null;
+
+        var value = reader.GetValue(ordinal);
+        var underlyingType = Nullable.GetUnderlyingType(targetType) ?? targetType;
+
+        if (underlyingType.IsEnum)
+            return Enum.ToObject(underlyingType, value);
+
+        if (underlyingType.IsInstanceOfType(value))
+            return value;
+
+        return Convert.ChangeType(value, underlyingType, System.Globalization.CultureInfo.InvariantCulture);
     }
 }

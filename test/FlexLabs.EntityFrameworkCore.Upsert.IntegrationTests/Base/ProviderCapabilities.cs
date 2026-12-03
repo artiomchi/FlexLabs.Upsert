@@ -8,6 +8,8 @@ public enum Capability
 {
     /// <summary>RunAndReturn / RunAndReturnAsync.</summary>
     ReturningRecords,
+    /// <summary>RunAndReturn / RunAndReturnAsync with a projection that reads the old (deleted) and the new (inserted) row.</summary>
+    ReturningProjection,
     /// <summary>Owned entities mapped to columns/tables (the in-memory provider has no SQL mapping).</summary>
     OwnedEntities,
     /// <summary>EF complex properties mapped to columns.</summary>
@@ -49,6 +51,7 @@ public static class ProviderCapabilities
     {
         //                                             Supported on                         Skip reason (shown in the test report)
         [Capability.ReturningRecords]                  = ([Post, MSSQ, Sqli, InMe],         "Returning records is not implemented in MySQL and Oracle"),
+        [Capability.ReturningProjection]               = ([MSSQ],                           "Returning records with expression is only implemented in MsSQL"),
         [Capability.OwnedEntities]                     = ([Post, MSSQ, MySQ, Orac, Sqli],   "db doesn't support sql owned entities"),
         [Capability.ComplexProperties]                 = ([Post, MSSQ, MySQ, Orac, Sqli],   "db doesn't support sql complex properties"),
         [Capability.OwnedJson]                         = ([Post],                           "Owned json is only supported for postgres"),

@@ -61,9 +61,7 @@ public class PostgreSqlUpsertCommandRunner : RelationalUpsertCommandRunner
         }
 
         if (returnResult)
-        {
             result.Append(" RETURNING *");
-        }
 
         return result.ToString();
     }
