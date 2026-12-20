@@ -146,7 +146,9 @@ internal sealed class RelationalTable : RelationalTableBase
     private IEnumerable<IColumnBase> GetOwnedColumns(IEntityType entityType, string? path = null, Func<object, object?>? getter = null, Func<IProperty, bool>? propertyFilter = null)
     {
         // Find all properties of Owned Entities
-        var owned = entityType.GetNavigations().Where(_ => _.ForeignKey.IsOwnership);
+        var owned = entityType
+            .GetNavigations()
+            .Where(navigation => navigation.ForeignKey.IsOwnership && !navigation.IsOnDependent);
 
         foreach (var navigation in owned)
         {
