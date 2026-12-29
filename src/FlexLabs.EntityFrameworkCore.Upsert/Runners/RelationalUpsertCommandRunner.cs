@@ -227,7 +227,17 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
                     var left = ExpandValue(expression.Value1, expandLeftColumn);
                     var right = ExpandValue(expression.Value2!, expandLeftColumn);
                     var op = GetSimpleOperator(expression.ExpressionType);
-                    return $"{left} {op} {right}";
+                    var comparison = $"{left} {op} {right}";
+
+                    // Comparing anything to NULL is never true in SQL. In C# two nulls are equal, and null differs from any value.
+                    return (expression.ExpressionType, CanBeNull(expression.Value1), CanBeNull(expression.Value2!)) switch
+                    {
+                        (ExpressionType.Equal, true, true) => $"{comparison} OR ( {left} IS NULL AND {right} IS NULL )",
+                        (ExpressionType.NotEqual, true, true) => $"{comparison} OR ( {left} IS NULL AND {right} IS NOT NULL ) OR ( {left} IS NOT NULL AND {right} IS NULL )",
+                        (ExpressionType.NotEqual, true, false) => $"{comparison} OR {left} IS NULL",
+                        (ExpressionType.NotEqual, false, true) => $"{comparison} OR {right} IS NULL",
+                        _ => comparison,
+                    };
                 }
 
             case ExpressionType.Coalesce:
@@ -263,6 +273,14 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
             default: throw new NotSupportedException("Don't know how to process operation: " + expression.ExpressionType);
         }
     }
+
+    private static bool CanBeNull(IKnownValue value) => value switch
+    {
+        PropertyValue { Column: RelationalColumn column } => column.Property.IsColumnNullable(),
+        KnownExpression { ExpressionType: ExpressionType.Coalesce } coalesce => CanBeNull(coalesce.Value2!),
+        KnownExpression expression => expression.GetPropertyValues().Any(CanBeNull),
+        _ => false,
+    };
 
     /// <summary>
     /// Translates a check for null values to sql

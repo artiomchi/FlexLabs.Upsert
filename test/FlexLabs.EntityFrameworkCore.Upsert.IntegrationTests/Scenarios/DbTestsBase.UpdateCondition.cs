@@ -222,4 +222,68 @@ public abstract partial class DbTestsBase
             test => test.Should().MatchModel(dbItem1, num2: dbItem1.Num2 + 1, text1: "world"),
             test => test.Should().MatchModel(dbItem2));
     }
+
+    [Theory]
+    [InlineData(null, "who", true)]
+    [InlineData("hello", null, true)]
+    [InlineData("hello", "who", true)]
+    [InlineData("hello", "hello", false)]
+    [InlineData(null, null, false)]
+    public void Upsert_UpdateCondition_NotEqual_NullableColumn(string existing, string incoming, bool updated)
+    {
+        var dbItem = new TestEntity { Num1 = 1, Num2 = 7, Text1 = existing };
+        var newItem = new TestEntity { Num1 = 1, Num2 = 2, Text1 = incoming };
+
+        using var dbContext = Arrange(dbItem);
+
+        dbContext.TestEntities.Upsert(newItem)
+            .On(j => j.Num1)
+            .UpdateIf((ed, en) => ed.Text1 != en.Text1)
+            .Run();
+
+        dbContext.TestEntities.OrderBy(t => t.ID).Should().SatisfyRespectively(
+            test => test.Should().MatchModel(updated ? newItem : dbItem));
+    }
+
+    [Theory]
+    [InlineData(null, null, true)]
+    [InlineData(5, 5, true)]
+    [InlineData(5, 6, false)]
+    [InlineData(null, 5, false)]
+    [InlineData(5, null, false)]
+    public void Upsert_UpdateCondition_Equal_NullableColumn(int? existing, int? incoming, bool updated)
+    {
+        var dbItem = new TestEntity { Num1 = 1, Num2 = 7, NumNullable1 = existing };
+        var newItem = new TestEntity { Num1 = 1, Num2 = 2, NumNullable1 = incoming };
+
+        using var dbContext = Arrange(dbItem);
+
+        dbContext.TestEntities.Upsert(newItem)
+            .On(j => j.Num1)
+            .UpdateIf((ed, en) => ed.NumNullable1 == en.NumNullable1)
+            .Run();
+
+        dbContext.TestEntities.OrderBy(t => t.ID).Should().SatisfyRespectively(
+            test => test.Should().MatchModel(updated ? newItem : dbItem));
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("hello", true)]
+    [InlineData("locked", false)]
+    public void Upsert_UpdateCondition_NotEqualToValue_NullableColumn(string existing, bool updated)
+    {
+        var dbItem = new TestEntity { Num1 = 1, Num2 = 7, Text1 = existing };
+        var newItem = WhoWhereEntity();
+
+        using var dbContext = Arrange(dbItem);
+
+        dbContext.TestEntities.Upsert(newItem)
+            .On(j => j.Num1)
+            .UpdateIf(j => j.Text1 != "locked")
+            .Run();
+
+        dbContext.TestEntities.OrderBy(t => t.ID).Should().SatisfyRespectively(
+            test => test.Should().MatchModel(updated ? newItem : dbItem));
+    }
 }
