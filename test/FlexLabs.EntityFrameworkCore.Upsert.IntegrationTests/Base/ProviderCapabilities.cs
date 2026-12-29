@@ -24,6 +24,8 @@ public enum Capability
     TextColumnDefaults,
     /// <summary>Computed columns.</summary>
     ComputedColumns,
+    /// <summary>The result of a comparison can be compared again: <c>(a == b) != false</c>.</summary>
+    ComparisonAsValue,
     /// <summary>Needs a hand-written schema, so it is only exercised with the in-memory provider.</summary>
     CustomSchemaUnspecifiedDefault,
     /// <summary>Needs a hand-written schema, so it is only exercised with the in-memory provider.</summary>
@@ -57,6 +59,7 @@ public static class ProviderCapabilities
         [Capability.SqlDefaults]                       = ([Post, MSSQ, MySQ, Orac, Sqli],   "In memory db doesn't support default sql values"),
         [Capability.TextColumnDefaults]                = ([Post, MSSQ, Orac, Sqli, InMe],   "Default values on text columns not supported in MySQL"),
         [Capability.ComputedColumns]                   = ([Post, MSSQ, MySQ, Orac, Sqli],   "In memory db doesn't support sql computed columns"),
+        [Capability.ComparisonAsValue]                 = ([Post, MySQ, Orac, Sqli, InMe],   "SQL Server can't use the result of a comparison as a value"),
         [Capability.CustomSchemaUnspecifiedDefault]    = ([InMe],                           "Relational providers can't create a schema for a column with an unspecified default value"),
         [Capability.CustomSchemaPropertyWithoutSetter] = ([InMe],                           "Properties without a setter need a custom schema, so it's only tested with the in-memory provider"),
         [Capability.CustomSchemaDefaultMatchColumn]    = ([InMe],                           "Match columns with default values need a custom schema, so it's only tested with the in-memory provider"),

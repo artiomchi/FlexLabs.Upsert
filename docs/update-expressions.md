@@ -29,7 +29,8 @@ Inside the expression, you can use:
 
 * Property values from `existing` and `incoming`
 * Arithmetic: `+`, `-`, `*`, `/`, `%`
-* Comparisons and logic, in conditions and conditional expressions: `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`
+* Comparisons and logic, in conditions and conditional expressions: `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`.
+  `==` and `!=` treat `null` the way C# does: two nulls are equal, and `null` differs from any other value
 * Null coalescing: `existing.Name ?? incoming.Name`
 * Conditional expressions: `existing.Visits > 10 ? 10 : existing.Visits + 1`
 * Constants and variables from your code
