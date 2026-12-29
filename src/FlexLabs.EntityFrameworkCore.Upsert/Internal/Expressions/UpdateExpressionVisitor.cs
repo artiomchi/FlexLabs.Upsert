@@ -39,6 +39,18 @@ internal class UpdateExpressionVisitor(
                         _ => new KnownExpression(node.NodeType, left, right)
                     };
                 }
+            case ExpressionType.And when node.Type == typeof(bool?):
+            case ExpressionType.Or when node.Type == typeof(bool?):
+                {
+                    // null & false is false and null | true is true in C#, but both are NULL in SQL
+                    var isOr = node.NodeType == ExpressionType.Or;
+                    return Visit(Expression.Condition(
+                        Expression.OrElse(
+                            Expression.Equal(node.Left, Expression.Constant(!isOr, typeof(bool?))),
+                            Expression.Equal(node.Right, Expression.Constant(isOr, typeof(bool?)))),
+                        node.Right,
+                        node.Left));
+                }
             case ExpressionType.Add:
             case ExpressionType.Divide:
             case ExpressionType.Modulo:

@@ -177,7 +177,10 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
                 return Parameter(constVal.ArgumentIndex);
 
             case KnownExpression expression:
-                return $"( {ExpandExpression(expression, expandLeftColumn)} )";
+                // In SQL a comparison can also be NULL. It has to be true or false when its result is used as a value.
+                return CanBeUnknown(expression)
+                    ? $"COALESCE({ExpandCondition(expression, expandLeftColumn)}, FALSE)"
+                    : ExpandCondition(expression, expandLeftColumn);
 
             default:
                 throw new InvalidOperationException();
@@ -221,7 +224,12 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
                     var value2Null = expression.Value2 is ConstantValue constant2 && constant2.Value == null;
                     if (value1Null || value2Null)
                     {
-                        return IsNullExpression(value2Null ? expression.Value1! : expression.Value2!, expression.ExpressionType == ExpressionType.NotEqual);
+                        var nullable = value2Null ? expression.Value1 : expression.Value2!;
+                        var notNull = expression.ExpressionType == ExpressionType.NotEqual;
+                        if (expandLeftColumn == null)
+                            return IsNullExpression(nullable, notNull);
+
+                        return $"{ExpandValue(nullable, expandLeftColumn)} IS {(notNull ? "NOT NULL" : "NULL")}";
                     }
 
                     var left = ExpandValue(expression.Value1, expandLeftColumn);
@@ -251,7 +259,7 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
                 {
                     var ifTrue = ExpandValue(expression.Value1, expandLeftColumn);
                     var ifFalse = ExpandValue(expression.Value2!, expandLeftColumn);
-                    var test = ExpandValue(expression.Value3!, expandLeftColumn);
+                    var test = ExpandCondition(expression.Value3!, expandLeftColumn);
                     return $"CASE WHEN {test} THEN {ifTrue} ELSE {ifFalse} END";
                 }
 
@@ -265,8 +273,8 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
             case ExpressionType.OrElse:
                 {
                     var exp = expression.ExpressionType == ExpressionType.AndAlso ? "AND" : "OR";
-                    var left = ExpandValue(expression.Value1, expandLeftColumn);
-                    var right = ExpandValue(expression.Value2!, expandLeftColumn);
+                    var left = ExpandCondition(expression.Value1, expandLeftColumn);
+                    var right = ExpandCondition(expression.Value2!, expandLeftColumn);
                     return $"{left} {exp} {right}";
                 }
 
@@ -274,11 +282,30 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
         }
     }
 
+    /// <summary>
+    /// Expand a value that is only tested for being true, where NULL counts as false
+    /// </summary>
+    private string ExpandCondition(IKnownValue value, Func<string, string>? expandLeftColumn)
+        => value is KnownExpression expression
+            ? $"( {ExpandExpression(expression, expandLeftColumn)} )"
+            : ExpandValue(value, expandLeftColumn);
+
+    private static bool IsComparison(KnownExpression expression) => expression.ExpressionType
+        is ExpressionType.Equal or ExpressionType.NotEqual
+        or ExpressionType.LessThan or ExpressionType.LessThanOrEqual
+        or ExpressionType.GreaterThan or ExpressionType.GreaterThanOrEqual
+        or ExpressionType.AndAlso or ExpressionType.OrElse;
+
+    private static bool CanBeUnknown(KnownExpression expression) => IsComparison(expression)
+        && (expression.GetPropertyValues().Any(CanBeNull) || expression.GetConstantValues().Any(CanBeNull));
+
     private static bool CanBeNull(IKnownValue value) => value switch
     {
+        ConstantValue constant => constant.Value == null,
         PropertyValue { Column: RelationalColumn column } => column.Property.IsColumnNullable(),
+        KnownExpression expression when IsComparison(expression) => false,
         KnownExpression { ExpressionType: ExpressionType.Coalesce } coalesce => CanBeNull(coalesce.Value2!),
-        KnownExpression expression => expression.GetPropertyValues().Any(CanBeNull),
+        KnownExpression expression => CanBeNull(expression.Value1) || CanBeNull(expression.Value2!),
         _ => false,
     };
 
