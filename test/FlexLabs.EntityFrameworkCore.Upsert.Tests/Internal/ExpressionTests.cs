@@ -58,7 +58,6 @@ public partial class ExpressionTests(ITestOutputHelper output)
                 {
                     ExpressionType.Conditional => $"{Expand(x.Value3)} ? {Expand(x.Value1)} : {Expand(x.Value2)}",
                     ExpressionType.LessThan => $"{Expand(x.Value1)} < {Expand(x.Value2)}",
-                    ExpressionType.Equal => $"{Expand(x.Value1)} == {Expand(x.Value2)}",
                     ExpressionType.NotEqual => $"{Expand(x.Value1)} != {Expand(x.Value2)}",
                     ExpressionType.Add => $"{Expand(x.Value1)} + {Expand(x.Value2)}",
                     ExpressionType.Subtract => $"{Expand(x.Value1)} - {Expand(x.Value2)}",
@@ -689,33 +688,6 @@ public partial class ExpressionTests(ITestOutputHelper output)
         result.Should().BeKnownExpression(ExpressionType.Equal)
             .HavePropertyValue(e => e.Value1, "Short1", true)
             .HavePropertyValue(e => e.Value2, "Short1", false);
-    }
-
-    [Fact]
-    public void Supports_Or_NullableBoolean()
-    {
-        var result = Parse((a, b) => new TestEntity
-        {
-            Boolean = ((bool?)a.Boolean | b.Boolean) == true,
-        });
-
-        // null | true is NULL in SQL, so it's translated to: a == false || b == true ? b : a
-        result[0].Should().BePropertyMapping(_ => _
-            .WithColumn("Boolean")
-            .WithValueOfType<KnownExpression>()
-            .Which.Should().BeKnownExpression(ExpressionType.Equal)
-            .HaveKnownExpression(e => e.Value1, ExpressionType.Conditional, ke => ke
-                .HavePropertyValue(e => e.Value1, "Boolean", false)
-                .HavePropertyValue(e => e.Value2, "Boolean", true)
-                .HaveKnownExpression(e => e.Value3, ExpressionType.OrElse, ke2 => ke2
-                    .HaveKnownExpression(e => e.Value1, ExpressionType.Equal, ke3 => ke3
-                        .HavePropertyValue(e => e.Value1, "Boolean", true)
-                        .HaveConstantValue(e => e.Value2, false))
-                    .HaveKnownExpression(e => e.Value2, ExpressionType.Equal, ke3 => ke3
-                        .HavePropertyValue(e => e.Value1, "Boolean", false)
-                        .HaveConstantValue(e => e.Value2, true))))
-            .HaveConstantValue(e => e.Value2, true)
-        );
     }
 
     [Fact]

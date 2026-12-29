@@ -236,6 +236,8 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
                     var right = ExpandValue(expression.Value2!, expandLeftColumn);
                     var op = GetSimpleOperator(expression.ExpressionType);
                     var comparison = $"{left} {op} {right}";
+                    if (HasNullableLogic(expression))
+                        return comparison;
 
                     // Comparing anything to NULL is never true in SQL. In C# two nulls are equal, and null differs from any value.
                     return (expression.ExpressionType, CanBeNull(expression.Value1), CanBeNull(expression.Value2!)) switch
@@ -296,7 +298,16 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
         or ExpressionType.GreaterThan or ExpressionType.GreaterThanOrEqual
         or ExpressionType.AndAlso or ExpressionType.OrElse;
 
-    private static bool CanBeUnknown(KnownExpression expression) => IsComparison(expression)
+    /// <summary>
+    /// null | true and null &amp; false are NULL in SQL, but not in C#. Null checks on their result would be wrong.
+    /// </summary>
+    private static bool HasNullableLogic(IKnownValue value) => value is KnownExpression expression
+        && (IsNullableLogic(expression) || expression.GetValues().Any(HasNullableLogic));
+
+    private static bool IsNullableLogic(KnownExpression expression) => expression.ExpressionType is ExpressionType.And or ExpressionType.Or
+        && expression.GetPropertyValues().Any(p => p.Column is RelationalColumn column && column.Property.ClrType == typeof(bool?));
+
+    private static bool CanBeUnknown(KnownExpression expression) => IsComparison(expression) && !HasNullableLogic(expression)
         && (expression.GetPropertyValues().Any(CanBeNull) || expression.GetConstantValues().Any(CanBeNull));
 
     private static bool CanBeNull(IKnownValue value) => value switch
